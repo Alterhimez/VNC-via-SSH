@@ -1,9 +1,5 @@
 # VNC-via-SSH
-VNC via SSH python program by Alterhimez. Needs to use some external vnc viewer such as TightVNC (tested) RealVNC or UltraVNC
-
-# x11vnc SSH+SSL Viewer
-
-A small Windows GUI launcher that connects to an **x11vnc server started with `-ssl`** through an **SSH tunnel**, then opens your normal VNC viewer (TigerVNC, TightVNC, RealVNC, UltraVNC).
+VNC via SSH python program by Alterhimez. Needs to use some external vnc viewer such as TightVNC (tested), TigerVNC, RealVNC, UltraVNC
 
 ## Why
 
@@ -23,12 +19,12 @@ VNC viewer ──plain──> 127.0.0.1:LPORT (this app)
 - Local listener bound to `127.0.0.1` only
 - Auto-detects common viewer install paths; viewer and arguments are configurable
 - Tunnel closes automatically when the viewer exits
-- Settings remembered between runs (passwords are never saved)
+- Settings remembered between runs; optional SSH credential storage in Windows Credential Manager
 
 ## Requirements
 
-- Windows with Python 3.9+
-- `paramiko` (`pip install -r requirements.txt`)
+- Windows with Python 3.11+
+- `paramiko` and `keyring` (`pip install -r requirements.txt`)
 - A VNC viewer installed (e.g. TigerVNC, TightVNC, RealVNC Viewer)
 
 ## Usage
@@ -50,9 +46,13 @@ Fill in:
 | VNC viewer exe | Path to your viewer; leave blank to only open the tunnel |
 | Viewer arguments | Default `127.0.0.1::{port}` (works with TigerVNC and TightVNC) |
 
-Click **Connect**. On first use you'll be asked to confirm the SSH host key and the x11vnc certificate fingerprint.
+Click **Connect**. On first use you'll be asked to confirm the SSH host key and the x11vnc certificate fingerprint. Verify both independently before accepting.
 
 The VNC password asked by your viewer is the x11vnc password, not the SSH password.
+
+### Remembering SSH credentials
+
+Tick **Remember SSH password / passphrase** before connecting. After a successful tunnel setup, the secret is saved in Windows Credential Manager, scoped to host, SSH port, username and key-file path. The last profile is loaded automatically at startup; use **Load saved password** after changing profiles. **Forget saved** removes the credential for the currently entered profile. Unticking the checkbox prevents saving but does not delete an existing credential. The VNC password is not managed by this application. Other processes running as your Windows user may be able to access stored credentials.
 
 ### RealVNC note
 
@@ -97,8 +97,8 @@ systemctl --user enable --now x11vnc
 ## Build a standalone .exe
 
 ```
-pip install pyinstaller
-python -m PyInstaller --onefile --noconsole x11vnc_viewer.py
+pip install -r requirements.txt pyinstaller
+python -m PyInstaller --onefile --noconsole --hidden-import keyring.backends.Windows x11vnc_viewer.py
 ```
 
 The executable appears in `dist/`.
@@ -126,6 +126,10 @@ Config and pinned keys live in `%APPDATA%\x11vnc-viewer\`:
 - SSH already encrypts the link; TLS is required only because x11vnc was started with `-ssl`.
 - Never expose x11vnc to untrusted networks; keep `-localhost` and reach it through SSH or a VPN such as Tailscale.
 - Classic VNC passwords are truncated to 8 characters.
+
+## Development
+
+Run `python -m unittest discover -s tests` and `python -m compileall -q x11vnc_viewer.py tests`. CI runs these checks and audits installed dependencies. A real Windows SSH/TLS/VNC connection still requires manual integration testing.
 
 ## License
 

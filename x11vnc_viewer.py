@@ -17,7 +17,7 @@ Security:
     pinned on first use; a changed certificate is refused
   * local listener binds to 127.0.0.1 only
 
-Requires: Python 3.9+, `pip install paramiko`
+Requires: Python 3.11+, `pip install -r requirements.txt`
 Build exe: pip install pyinstaller && pyinstaller --onefile --noconsole x11vnc_viewer.py
 """
 import base64
@@ -28,10 +28,27 @@ import socket
 import ssl
 import subprocess
 import threading
+import tempfile
+import queue
+import shlex
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import paramiko
+
+
+def credential_backend():
+    # Never fall back to a plaintext or third-party keyring.
+    from keyring.backends.Windows import WinVaultKeyring
+    return WinVaultKeyring()
+
+
+def credential_id(v):
+    return json.dumps([v["host"].strip().lower(), int(v["port"] or 22),
+                       v["user"].strip(), v["keyfile"].strip()], ensure_ascii=False)
+
+
+SERVICE = "VNC-via-SSH"
 
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "x11vnc-viewer")
 os.makedirs(APP_DIR, exist_ok=True)
@@ -52,13 +69,19 @@ def load_json(path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except FileNotFoundError:
         return default
 
 
 def save_json(path, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    fd, temp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
 
 
 def pipe(src, dst, done):
@@ -68,7 +91,7 @@ def pipe(src, dst, done):
             if not data:
                 break
             dst.sendall(data)
-    except Exception:
+    except (OSError, EOFError, paramiko.SSHException):
         pass
     finally:
         done.set()
@@ -114,6 +137,7 @@ class Tunnel:
     # ---- SSH -------------------------------------------------------------
     def connect_ssh(self, host, port, user, password, keyfile, passphrase):
         c = paramiko.SSHClient()
+        self.client = c
         if os.path.exists(HOSTS_FILE):
             c.load_host_keys(HOSTS_FILE)
         c.set_missing_host_key_policy(TofuPolicy(self.confirm))
@@ -122,7 +146,8 @@ class Tunnel:
                   password=password or None,
                   key_filename=keyfile or None,
                   passphrase=passphrase or None,
-                  allow_agent=True, look_for_keys=True, timeout=15)
+                  allow_agent=True, look_for_keys=True, timeout=15,
+                  banner_timeout=15, auth_timeout=15, channel_timeout=15)
         c.get_transport().set_keepalive(30)
         self.client = c
         self.log("SSH: connected.")
@@ -135,9 +160,7 @@ class Tunnel:
     def tls_over_channel(self, rport):
         chan = self.open_channel(rport)
         a, b = socket.socketpair()
-        done = threading.Event()
-        threading.Thread(target=pipe, args=(chan, a, done), daemon=True).start()
-        threading.Thread(target=pipe, args=(a, chan, done), daemon=True).start()
+        threading.Thread(target=bridge, args=(chan, a), daemon=True).start()
         try:
             b.settimeout(15)
             tls = self.ctx.wrap_socket(b)
@@ -178,7 +201,9 @@ class Tunnel:
     # ---- local proxy -----------------------------------------------------
     def start_proxy(self, rport, lport):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener = s
         s.bind(("127.0.0.1", lport))
+        s.settimeout(1)
         s.listen(5)
         self.listener = s
         threading.Thread(target=self._accept, args=(rport,), daemon=True).start()
@@ -188,17 +213,22 @@ class Tunnel:
         while not self.stopped.is_set():
             try:
                 conn, _ = self.listener.accept()
-            except Exception:
+            except socket.timeout:
+                continue
+            except OSError:
                 break
             threading.Thread(target=self._handle, args=(conn, rport), daemon=True).start()
 
     def _handle(self, conn, rport):
+        tls = None
         try:
             tls = self.tls_over_channel(rport)
             self.verify_cert(tls, first_use_ok=False)
         except Exception as e:
             self.log(f"Connection refused: {e}")
             conn.close()
+            if tls is not None:
+                tls.close()
             return
         self.log("Viewer connected.")
         bridge(conn, tls)
@@ -218,6 +248,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("x11vnc SSH+SSL Viewer")
+        self.events = queue.Queue()
+        self.closing = threading.Event()
         cfg = load_json(CFG_FILE, {})
         self.tunnel = None
         self.viewer_proc = None
@@ -258,11 +290,18 @@ class App:
         ttk.Button(f, text="...", width=3,
                    command=lambda: self.browse("viewer")).grid(row=7, column=2, padx=3)
 
+        self.remember = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Remember SSH password / passphrase",
+                        variable=self.remember).grid(row=9, column=0, columnspan=2, sticky="w")
+        ttk.Button(f, text="Forget saved", command=self.forget).grid(row=9, column=2)
+        ttk.Button(f, text="Load saved password", command=self.load_password).grid(row=10, column=0, columnspan=3, sticky="ew")
         self.btn = ttk.Button(f, text="Connect", command=self.toggle)
-        self.btn.grid(row=len(rows), column=0, columnspan=3, pady=8, sticky="ew")
+        self.btn.grid(row=11, column=0, columnspan=3, pady=8, sticky="ew")
         self.logbox = tk.Text(f, height=10, width=70, state="disabled")
-        self.logbox.grid(row=len(rows) + 1, column=0, columnspan=3, sticky="nsew")
+        self.logbox.grid(row=12, column=0, columnspan=3, sticky="nsew")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.after(50, self.drain)
+        self.load_password(quiet=True)
 
     # ---- helpers ---------------------------------------------------------
     def browse(self, key):
@@ -270,26 +309,55 @@ class App:
         if p:
             self.vars[key].set(p)
 
+    def drain(self):
+        while not self.events.empty():
+            self.events.get_nowait()()
+        if not self.closing.is_set():
+            self.root.after(50, self.drain)
+
+    def values(self):
+        return {k: x.get() for k, x in self.vars.items()}
+
+    def load_password(self, quiet=False):
+        try:
+            secret = credential_backend().get_password(SERVICE, credential_id(self.values()))
+            self.vars["password"].set(secret or "")
+            self.remember.set(secret is not None)
+        except Exception as exc:
+            if not quiet:
+                messagebox.showerror("Credential Manager", str(exc))
+
+    def forget(self):
+        try:
+            backend = credential_backend()
+            identity = credential_id(self.values())
+            if backend.get_password(SERVICE, identity) is not None:
+                backend.delete_password(SERVICE, identity)
+            self.vars["password"].set("")
+            self.remember.set(False)
+        except Exception as exc:
+            messagebox.showerror("Credential Manager", str(exc))
+
     def log(self, msg):
-        def w():
+        def write():
             self.logbox.configure(state="normal")
             self.logbox.insert("end", msg + "\n")
             self.logbox.see("end")
             self.logbox.configure(state="disabled")
-        self.root.after(0, w)
+        self.events.put(write)
 
     def confirm(self, msg):
         ev, res = threading.Event(), []
         def ask():
-            self.root.deiconify()
-            self.root.lift()
-            self.root.attributes("-topmost", True)
-            res.append(messagebox.askyesno("Confirm", msg, parent=self.root))
-            self.root.attributes("-topmost", False)
-            ev.set()
-        self.root.after(0, ask)
-        ev.wait()
-        return res[0]
+            try:
+                res.append(messagebox.askyesno("Confirm", msg, parent=self.root))
+            finally:
+                ev.set()
+        self.events.put(ask)
+        while not ev.wait(0.1):
+            if self.closing.is_set():
+                return False
+        return bool(res and res[0])
 
     def save_cfg(self):
         keys = ("host", "port", "user", "keyfile", "rport", "lport", "viewer", "args")
@@ -301,15 +369,17 @@ class App:
             self.disconnect()
         else:
             self.btn.configure(state="disabled", text="Connecting ...")
-            threading.Thread(target=self.connect, daemon=True).start()
+            v = self.values()
+            threading.Thread(target=self.connect, args=(v, self.remember.get()), daemon=True).start()
 
-    def connect(self):
-        v = {k: x.get().strip() for k, x in self.vars.items()}
-        v["password"] = self.vars["password"].get()
+    def connect(self, v, remember):
+        v = {k: x.strip() if k != "password" else x for k, x in v.items()}
         t = Tunnel(self.log, self.confirm)
         try:
             host, port = v["host"], int(v["port"] or 22)
             rport = int(v["rport"] or 5900)
+            if not host or not v["user"] or not 1 <= port <= 65535 or not 1 <= rport <= 65535 or not 0 <= int(v["lport"] or 0) <= 65535:
+                raise ValueError("Host, user and valid ports are required")
             t.pin_key = f"{host}:{port}->{rport}"
             t.connect_ssh(host, port, v["user"], v["password"], v["keyfile"], v["password"])
             t.probe(rport)
@@ -317,28 +387,38 @@ class App:
         except Exception as e:
             self.log(f"ERROR: {e!r}")
             t.stop()
-            self.root.after(0, lambda: self.btn.configure(state="normal", text="Connect"))
+            self.events.put(lambda: self.btn.configure(state="normal", text="Connect"))
             return
+        if self.closing.is_set():
+            t.stop()
+            return
+        self.events.put(lambda: self.finish_connect(t, v, remember, lport))
+
+    def finish_connect(self, t, v, remember, lport):
         self.tunnel = t
-        self.save_cfg()
+        try:
+            save_json(CFG_FILE, {k: val for k, val in v.items() if k != "password"})
+            if remember and v["password"]:
+                credential_backend().set_password(SERVICE, credential_id(v), v["password"])
+        except Exception as exc:
+            self.log(f"Could not save settings or credential: {exc}")
         self.log(f"Tunnel ready: 127.0.0.1:{lport}")
         if v["viewer"]:
             try:
-                args = v["args"].replace("{port}", str(lport)).split()
+                args = shlex.split(v["args"].replace("{port}", str(lport)))
                 self.viewer_proc = subprocess.Popen([v["viewer"], *args])
-                threading.Thread(target=self.watch_viewer, daemon=True).start()
+                threading.Thread(target=self.watch_viewer, args=(self.viewer_proc, t), daemon=True).start()
             except Exception as e:
                 self.log(f"Could not start viewer: {e}")
         else:
             self.log(f"No viewer set - point any VNC viewer at 127.0.0.1:{lport}")
-        self.root.after(0, lambda: self.btn.configure(state="normal", text="Disconnect"))
+        self.btn.configure(state="normal", text="Disconnect")
 
-    def watch_viewer(self):
-        proc = self.viewer_proc
+    def watch_viewer(self, proc, tunnel):
         if proc:
             proc.wait()
             self.log("Viewer closed - tearing down tunnel.")
-            self.root.after(0, self.disconnect)
+            self.events.put(lambda: self.disconnect() if self.tunnel is tunnel else None)
 
     def disconnect(self):
         if self.tunnel:
@@ -349,6 +429,7 @@ class App:
         self.log("Disconnected.")
 
     def on_close(self):
+        self.closing.set()
         self.disconnect()
         self.root.destroy()
 
